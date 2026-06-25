@@ -1,0 +1,241 @@
+// ======================================================
+// Logistics Agent UAT Data Pull (Cohorts & Case Details Only)
+// Execute Anonymous - Production
+// ======================================================
+public class CsvUtil {
+    public String esc(String v) {
+        if (v == null) return '';
+        String x = v.replace('"', '""');
+        if (x.contains(',') || x.contains('"') || x.contains('\n') || x.contains('\r')) {
+            return '"' + x + '"';
+        }
+        return x;
+    }
+    public void addRow(List<String> lines, List<String> cols) {
+        List<String> out = new List<String>();
+        for (String c : cols) out.add(esc(c));
+        lines.add(String.join(out, ','));
+    }
+    public ContentVersion saveCsv(String title, List<String> lines) {
+        ContentVersion cv = new ContentVersion(
+            Title = title,
+            PathOnClient = title + '.csv',
+            VersionData = Blob.valueOf(String.join(lines, '\n'))
+        );
+        insert cv;
+        return cv;
+    }
+}
+
+CsvUtil util = new CsvUtil();
+String TARGET_RT_DEV_NAME = 'NMDP_Hand_Carried';
+
+// -------------------------
+// 1) FY boundaries
+// -------------------------
+Date todayD = Date.today();
+Integer fyStartYear = (todayD.month() >= 10) ? todayD.year() : todayD.year() - 1;
+Date currentFyStart = Date.newInstance(fyStartYear, 10, 1);
+Date priorFyStart = Date.newInstance(fyStartYear - 1, 10, 1);
+
+// -------------------------
+// 2) Init CSV buffers (Only Cohorts and Case Details)
+// -------------------------
+Map<String, List<String>> csv = new Map<String, List<String>>();
+csv.put('courier_cohorts', new List<String>{
+    'CourierVolunteerId,CourierVolunteerName,PersonContactId,HasHistory,ImportBothFY,ExportBothFY,DomesticBothFY,PriorOnly,CurrentOnly,NoHistoryControl'
+});
+csv.put('courier_case_details', new List<String>{
+    'CaseId,CaseNumber,CourierVolunteerId,CourierVolunteerName,Status,TransportType,Day1PickupDate,Day2PickupDate,CreatedDate'
+});
+
+// -------------------------
+// 3) Base historical couriers
+// -------------------------
+List<AggregateResult> base = [
+    SELECT NMDP_Courier_Volunteer__c volunteerId, COUNT(Id) c
+    FROM Case
+    WHERE RecordType.DeveloperName = :TARGET_RT_DEV_NAME
+    AND Status = 'Completed'
+    AND NMDP_Courier_Volunteer__c != null
+    AND NMDP_Day2_Pickup_Date__c != null
+    AND NMDP_Transport_Type__c IN ('Import','Export','Domestic')
+    GROUP BY NMDP_Courier_Volunteer__c
+];
+Set<Id> historicalCourierIds = new Set<Id>();
+
+for (AggregateResult ar : base) {
+    Id vId = (Id) ar.get('volunteerId');
+    if (vId != null) historicalCourierIds.add(vId);
+}
+
+Map<Id, Account> courierMap = new Map<Id, Account>();
+if (!historicalCourierIds.isEmpty()) {
+    courierMap = new Map<Id, Account>([
+        SELECT Id, Name, PersonContactId
+        FROM Account
+        WHERE Id IN :historicalCourierIds
+    ]);
+}
+
+// -------------------------
+// 4) Build type/FY map
+// -------------------------
+Map<Id, Set<String>> volTypeFyKeys = new Map<Id, Set<String>>();
+if (!historicalCourierIds.isEmpty()) {
+    for (Case c : [
+        SELECT NMDP_Courier_Volunteer__c, NMDP_Transport_Type__c, NMDP_Day2_Pickup_Date__c
+        FROM Case
+        WHERE RecordType.DeveloperName = :TARGET_RT_DEV_NAME
+        AND Status = 'Completed'
+        AND NMDP_Courier_Volunteer__c IN :historicalCourierIds
+        AND NMDP_Day2_Pickup_Date__c >= :priorFyStart
+        AND NMDP_Transport_Type__c IN ('Import','Export','Domestic')
+    ]) {
+        Id volId = c.NMDP_Courier_Volunteer__c;
+        String fyBucket = (c.NMDP_Day2_Pickup_Date__c >= currentFyStart) ? 'CURRENT' : 'PRIOR';
+        String key = c.NMDP_Transport_Type__c + '_' + fyBucket;
+        if (!volTypeFyKeys.containsKey(volId)) volTypeFyKeys.put(volId, new Set<String>());
+        volTypeFyKeys.get(volId).add(key);
+    }
+}
+
+Set<Id> importBoth = new Set<Id>();
+Set<Id> exportBoth = new Set<Id>();
+Set<Id> domesticBoth = new Set<Id>();
+
+for (Id volId : volTypeFyKeys.keySet()) {
+    Set<String> keys = volTypeFyKeys.get(volId);
+    if (keys.contains('Import_CURRENT') && keys.contains('Import_PRIOR')) importBoth.add(volId);
+    if (keys.contains('Export_CURRENT') && keys.contains('Export_PRIOR')) exportBoth.add(volId);
+    if (keys.contains('Domestic_CURRENT') && keys.contains('Domestic_PRIOR')) domesticBoth.add(volId);
+}
+
+// -------------------------
+// 5) Control cohorts
+// -------------------------
+Set<Id> priorOnly = new Set<Id>();
+Set<Id> currentOnly = new Set<Id>();
+for (Id volId : volTypeFyKeys.keySet()) {
+    Boolean hasCurrent = false, hasPrior = false;
+    for (String k : volTypeFyKeys.get(volId)) {
+        if (k.endsWith('_CURRENT')) hasCurrent = true;
+        if (k.endsWith('_PRIOR')) hasPrior = true;
+    }
+    if (hasPrior && !hasCurrent) priorOnly.add(volId);
+    if (hasCurrent && !hasPrior) currentOnly.add(volId);
+}
+
+// Sample no-history couriers
+Set<Id> noHistorySample = new Set<Id>();
+for (Account a : [
+    SELECT Id, Name, PersonContactId
+    FROM Account
+    WHERE IsPersonAccount = true
+    AND PersonContactId != null
+    AND Id NOT IN :historicalCourierIds
+    LIMIT 50
+]) {
+    noHistorySample.add(a.Id);
+    courierMap.put(a.Id, a);
+}
+
+// -------------------------
+// 6) Selected courier pool
+// -------------------------
+Set<Id> selected = new Set<Id>();
+selected.addAll(importBoth);
+selected.addAll(exportBoth);
+selected.addAll(domesticBoth);
+
+Integer controlTake = 10;
+Integer i = 0; for (Id x : priorOnly) { if (i++ >= controlTake) break; selected.add(x); }
+i = 0; for (Id x : currentOnly) { if (i++ >= controlTake) break; selected.add(x); }
+i = 0; for (Id x : noHistorySample) { if (i++ >= controlTake) break; selected.add(x); }
+
+if (!selected.isEmpty()) {
+    for (Account a : [
+        SELECT Id, Name, PersonContactId
+        FROM Account
+        WHERE Id IN :selected
+    ]) {
+        courierMap.put(a.Id, a);
+    }
+}
+
+// -------------------------
+// 7) Cohort CSV Generation
+// -------------------------
+for (Id volId : selected) {
+    Account a = courierMap.get(volId);
+    util.addRow(csv.get('courier_cohorts'), new List<String>{
+        String.valueOf(volId),
+        a != null ? a.Name : '',
+        a != null ? String.valueOf(a.PersonContactId) : '',
+        String.valueOf(historicalCourierIds.contains(volId)),
+        String.valueOf(importBoth.contains(volId)),
+        String.valueOf(exportBoth.contains(volId)),
+        String.valueOf(domesticBoth.contains(volId)),
+        String.valueOf(priorOnly.contains(volId)),
+        String.valueOf(currentOnly.contains(volId)),
+        String.valueOf(noHistorySample.contains(volId))
+    });
+}
+
+// -------------------------
+// 8) Case Detail CSV Generation
+// -------------------------
+List<Case> selectedCases = new List<Case>();
+if (!selected.isEmpty()) {
+    selectedCases = [
+        SELECT Id, CaseNumber, NMDP_Courier_Volunteer__c, Status, NMDP_Transport_Type__c,
+               NMDP_Day1_Pickup_Date__c, NMDP_Day2_Pickup_Date__c, CreatedDate
+        FROM Case
+        WHERE RecordType.DeveloperName = :TARGET_RT_DEV_NAME
+        AND NMDP_Courier_Volunteer__c IN :selected
+        AND Status = 'Completed'
+        AND NMDP_Day2_Pickup_Date__c != null
+        AND NMDP_Transport_Type__c IN ('Import','Export','Domestic')
+        ORDER BY NMDP_Courier_Volunteer__c, NMDP_Day2_Pickup_Date__c DESC
+    ];
+}
+
+for (Case c : selectedCases) {
+    Account a = courierMap.get(c.NMDP_Courier_Volunteer__c);
+    util.addRow(csv.get('courier_case_details'), new List<String>{
+        String.valueOf(c.Id),
+        c.CaseNumber,
+        String.valueOf(c.NMDP_Courier_Volunteer__c),
+        a != null ? a.Name : '',
+        c.Status,
+        String.valueOf(c.NMDP_Transport_Type__c),
+        String.valueOf(c.NMDP_Day1_Pickup_Date__c),
+        String.valueOf(c.NMDP_Day2_Pickup_Date__c),
+        String.valueOf(c.CreatedDate)
+    });
+}
+
+// -------------------------
+// 9) Save Files
+// -------------------------
+List<ContentVersion> created = new List<ContentVersion>();
+for (String key : csv.keySet()) {
+    created.add(util.saveCsv(key, csv.get(key)));
+}
+
+Set<Id> versionIds = new Set<Id>();
+for (ContentVersion cv : created) versionIds.add(cv.Id);
+List<ContentVersion> saved = [
+    SELECT Id, Title, ContentDocumentId
+    FROM ContentVersion
+    WHERE Id IN :versionIds
+];
+
+// -------------------------
+// 10) Print Download Links
+// -------------------------
+System.debug('Created downloadable CSV files:');
+for (ContentVersion cv : saved) {
+    System.debug(cv.Title + ' -> /sfc/servlet.shepherd/document/download/' + cv.ContentDocumentId);
+}
+System.debug('Done.');
